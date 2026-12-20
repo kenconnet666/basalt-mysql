@@ -12,6 +12,7 @@ caching_sha2_password 服务器缓存里没有这个用户时要完整认证（T
 import std.core.collections.{List};
 import std.core.mem;
 import std.io;
+import std.db;
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
 import .protocol.{client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
 
@@ -45,6 +46,21 @@ pub const Result = struct {
 
     pub fn get(self: *const Result, row: usize, col: usize) ?[]const u8 {
         return self.cells.items[row * self.ncols + col];
+    }
+
+    /// 第 row 行按位置解码成 Row（std.db.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
+    pub fn decode(self: *const Result, Row: type, row: usize) !Row {
+        const ref = RowRef{ .res = self, .row = row };
+        return db.decode(Row, &ref);
+    }
+};
+
+const RowRef = struct {
+    res: *const Result,
+    row: usize,
+
+    pub fn column(self: *const RowRef, T: type, i: i32) !T {
+        return db.parse_text(T, self.res.get(self.row, i as usize));
     }
 };
 

@@ -49,3 +49,13 @@ test "服务器的错误" {
     bad.deinit();
     try #expect(false);
 }
+
+test "解码成结构体" {
+    var c = open() ?? return;
+    defer c.close();
+    var r = try c.query("select 'ada' as name, 36 as age, null as score, true as ok");
+    defer r.deinit();
+    const Row = struct { name: []const u8, age: i64, score: ?f64, ok: bool };
+    const row = try r.decode(Row, 0);
+    try #expect(row.name == "ada" and row.age == 36 and row.score == null and row.ok);
+}
