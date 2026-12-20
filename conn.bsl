@@ -1,7 +1,6 @@
 //*
 MySQL / MariaDB 连接：TCP、握手 v10、认证（mysql_native_password、caching_sha2_password 的快速认证）、文本查询（COM_QUERY）。
-caching_sha2_password 服务器缓存里没有这个用户时要完整认证（TLS 或 RSA 公钥加密密码）：TLS 升级还没做，现在报 error.full_auth_needed
-（先用 mysql 客户端登录一次就进缓存了）。
+caching_sha2_password 服务器缓存里没有这个用户时要完整认证：走 TLS 时直接发明文密码（加密的连接里），没有 TLS 时向服务器要 RSA 公钥、把（密码 + \0）和 nonce 异或后 OAEP（SHA-1）加密发回。
 
     var c = try Conn.connect(a, io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" });
     defer c.close();
@@ -15,6 +14,7 @@ import std.io;
 import std.tls;
 import std.db;
 import std.core.fmt;
+import std.crypto.{RsaPublicKey, encrypt_oaep, Sha1};
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
 import .protocol.{client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
 
@@ -231,6 +231,24 @@ pub const Conn = struct {
         self.secure = secure;
     }
 
+    // caching_sha2 的完整认证（没有 TLS）：把 (密码 + \0) 逐字节和 nonce 循环异或，用服务器的 RSA 公钥（PEM）做 OAEP（SHA-1）加密，发回去
+    fn send_encrypted_password(self: *Conn, seq: u8, pem: []const u8, password: []const u8, nonce: []const u8) !void {
+        const pk = RsaPublicKey.from_pem(pem) catch return error.bad_packet;
+        if (password.len + 1 > 200 or nonce.len == 0) return error.bad_packet;
+        var clear: [200]u8 = undefined;
+        for i in [0 .. password.len + 1) {
+            const b: u8 = if (i < password.len) password[i] else 0;
+            clear[i] = b ^ nonce[i % nonce.len];
+        }
+        var out: [512]u8 = undefined;
+        const ct = encrypt_oaep(Sha1, &out, clear[0 .. password.len + 1], &pk) catch return error.bad_packet;
+        self.w.clear();
+        const at = self.w.begin(seq);
+        self.w.raw(ct);
+        self.w.end(at);
+        try self.flush();
+    }
+
     fn token_for(self: *Conn, plugin: []const u8, password: []const u8, nonce: []const u8, t20: *[20]u8, t32: *[32]u8) ?[]const u8 {
         _ = self;
         if (plugin == "mysql_native_password") return native_password(t20, password, nonce);
@@ -242,6 +260,7 @@ pub const Conn = struct {
     fn finish_auth(self: *Conn, opts: Options, nonce0: *[20]u8, plugin0: []const u8) !void {
         var plugin = plugin0;
         var nonce: []const u8 = nonce0[0..];
+        var awaiting_key = false; // 没有 TLS 的完整认证：已经向服务器要了 RSA 公钥，等它回
         while (true) {
             const p = try self.read_packet();
             if (p.body.len == 0) return error.bad_packet;
@@ -266,14 +285,26 @@ pub const Conn = struct {
                 self.w.raw(token);
                 self.w.end(at);
                 try self.flush();
-            } else if (h == 0x01) { // AuthMoreData：0x03 快速认证成功（后面还有一个 OK），0x04 要完整认证
+            } else if (h == 0x01) { // AuthMoreData：0x03 快速认证成功（后面还有一个 OK），0x04 要完整认证，PEM 是服务器给的公钥
+                if (awaiting_key) { // 公钥来了：(密码 + \0) 和 nonce 循环异或，RSA-OAEP（SHA-1）加密发回去
+                    try self.send_encrypted_password(p.seq +% 1, p.body[1..], opts.password, nonce);
+                    awaiting_key = false;
+                    continue;
+                }
                 if (p.body.len >= 2 and p.body[1] == 0x03) continue;
-                // 要完整认证：加密的连接上直接发明文密码（\0 结尾）；没有 TLS 要 RSA 加密，没做
-                if (self.secure == null) return error.full_auth_needed;
                 self.w.clear();
-                const pw = self.w.begin(p.seq +% 1);
-                self.w.cstr(opts.password);
-                self.w.end(pw);
+                if (self.secure == null) {
+                    // 没有 TLS：要服务器的 RSA 公钥（一个字节 0x02），下一个包就是 PEM
+                    const rq = self.w.begin(p.seq +% 1);
+                    self.w.int1(0x02);
+                    self.w.end(rq);
+                    awaiting_key = true;
+                } else {
+                    // 加密的连接上直接发明文密码（\0 结尾）
+                    const pw = self.w.begin(p.seq +% 1);
+                    self.w.cstr(opts.password);
+                    self.w.end(pw);
+                }
                 try self.flush();
             } else {
                 return error.bad_packet;

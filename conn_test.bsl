@@ -120,3 +120,32 @@ test "TLS：证书不认识时握手失败，不是悄悄降级" {
     c.close();
     try #expect(false);
 }
+
+// 没有 TLS 的完整认证：用户刚建、不在服务器的 caching_sha2 缓存里，第一次登录要走 RSA 公钥加密密码
+// （测试容器：127.0.0.1:53306，root 密码 basalt；每次先重建用户，保证缓存是空的；没有容器就跳过）
+test "没有 TLS 的完整认证：向服务器要 RSA 公钥、OAEP 加密密码" {
+    var root = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "root", .password = "basalt", .database = "basalt" }) catch |e| {
+        io.println($"skip: MySQL root login failed ({#error_name(e)})");
+        return;
+    };
+    const setup = [_][]const u8{ "drop user if exists 'rsa_user'@'%'", "create user 'rsa_user'@'%' identified with caching_sha2_password by 's3cret-Pa55'", "grant select on basalt.* to 'rsa_user'@'%'", "flush privileges" };
+    for sql in setup {
+        var r = try root.query(sql);
+        r.deinit();
+    }
+    root.close();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "s3cret-Pa55", .database = "basalt" }) catch |e| {
+        io.println($"full auth failed: {#error_name(e)}");
+        try #expect(false);
+        return;
+    };
+    defer c.close();
+    io.println("RSA full auth ok");
+    var r = try c.query("select current_user()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).!.len > 0);
+    // 错的密码要被拒（不是卡住、也不是悄悄过）
+    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "wrong", .database = "basalt" }) catch return;
+    bad.close();
+    try #expect(false);
+}
