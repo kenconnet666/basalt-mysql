@@ -2,6 +2,7 @@
 // caching_sha2_password 要先在服务器缓存里：用 mysql 客户端以这个用户登录一次。
 import std.core.testing;
 import std.io;
+import std.tls;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -87,4 +88,35 @@ test "二进制的写入和读出" {
     try #expect(q.get(0, 1).! == "ada");
     try #expect(q.get(0, 2).! == "2026-12-20 07:30:01.250000");
     try #expect(q.get(0, 3).! == "2.5");
+}
+
+// TLS：服务器是 WSL 里用同一份自签证书起的 MySQL 容器（127.0.0.1:53307，证书 tests/server.crt；没有就跳过）。
+// 这个用户没登录过，caching_sha2 的缓存是空的：第一次登录走的就是完整认证（在 TLS 上直接发密码）
+test "TLS：SSLRequest 升级、自签证书当根、完整认证、查询" {
+    const crt = #embed_file("tests/server.crt");
+    var store = tls.RootStore.init(testing.allocator());
+    defer store.deinit();
+    _ = store.add_pem(crt);
+    const roots = store.roots();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+        io.println($"skip: TLS server on 127.0.0.1:53307 not usable ({#error_name(e)})");
+        return;
+    };
+    defer c.close();
+    io.println("TLS connected");
+    var r = try c.query("show session status like 'Ssl_cipher'");
+    defer r.deinit();
+    try #expect(r.get(0, 1).!.len > 0);
+}
+
+test "TLS：证书不认识时握手失败，不是悄悄降级" {
+    var store = tls.RootStore.init(testing.allocator());
+    defer store.deinit();
+    const roots = store.roots();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53307), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+        io.println($"rejected as expected: {#error_name(e)}");
+        return;
+    };
+    c.close();
+    try #expect(false);
 }

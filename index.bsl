@@ -1,11 +1,12 @@
 //*
 basalt-mysql：纯 basalt 实现的 MySQL 协议，不用 libmysqlclient。
 已做：握手 v10、认证插件（caching_sha2_password 的快速认证、mysql_native_password）、文本查询、带参数的二进制预编译语句、结果按位置解码成结构体（std.db.decode）。
-还没做：caching_sha2 的完整认证（要 TLS 或 RSA）、握手里 TLS 升级、预编译语句缓存、连接池、COM_STMT_SEND_LONG_DATA。
+TLS：`Options.tls = .{ .host = …, .roots = … }`（握手里先发 SSLRequest 再用 std.tls 握手；不给 roots 用系统根证书）；走 TLS 时 caching_sha2_password 的完整认证也做了。
+还没做：没有 TLS 时 caching_sha2 的完整认证（要 RSA 加密密码）、预编译语句缓存、连接池、COM_STMT_SEND_LONG_DATA。
 
     var conn = try mysql.Conn.connect(a, io.blocking(), io.Address.localhost(3306), .{ .user = "u", .password = "p", .database = "d" });
     var r = try conn.query_args("select name from users where id = ?", .{id});
     const row = try r.decode(Row, 0);
 *//
 
-pub import .conn.{Conn, Options, Result};
+pub import .conn.{Conn, Options, TlsOptions, Result};

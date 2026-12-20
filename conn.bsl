@@ -12,6 +12,7 @@ caching_sha2_password 服务器缓存里没有这个用户时要完整认证（T
 import std.core.collections.{List};
 import std.core.mem;
 import std.io;
+import std.tls;
 import std.db;
 import std.core.fmt;
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
@@ -19,10 +20,19 @@ import .protocol.{client_long_password, client_protocol_41, client_transactions,
 
 const client_plugin_auth_lenenc_client_data: u32 = 0x200000;
 
+/// TLS：握手里服务器声明支持 SSL 就先发 SSLRequest 再握手（不支持是 error.tls_unsupported）。
+/// host 是证书上的主机名；roots 不给用系统的根证书，自签的服务器给一个装了它证书的 RootStore.roots()。
+/// 走 TLS 时 caching_sha2_password 的完整认证也能做（在加密的连接上直接发密码）
+pub const TlsOptions = struct {
+    host: []const u8,
+    roots: ?*const tls.x509.Roots = null,
+};
+
 pub const Options = struct {
     user: []const u8,
     password: []const u8 = "",
     database: []const u8 = "",
+    tls: ?TlsOptions = null,
 };
 
 /// 文本结果：cells[行 * ncols + 列]，NULL 是 null
@@ -69,6 +79,9 @@ pub const Conn = struct {
     a: mem.Allocator,
     io: io.Io,
     sock: io.TcpStream,
+    // TLS 升级以后：套接字外面的字节流和 TLS 连接（放在堆上：Conn 是按值传的，TLS 连接里存着字节流的指针）
+    net: ?*io.Stream(io.TcpStream) = null,
+    secure: ?*tls.Conn = null,
     w: Writer,
     rbuf: List(u8),
     consumed: usize = 0,
@@ -91,6 +104,12 @@ pub const Conn = struct {
         self.w.clear();
         self.w.com_quit();
         self.flush() catch {};
+        if (self.secure) |t| {
+            t.close();
+            t.deinit();
+            mem.destroy(self.a, t);
+        }
+        if (self.net) |n| mem.destroy(self.a, n);
         self.sock.close(self.io);
         self.w.deinit();
         self.rbuf.deinit();
@@ -98,7 +117,11 @@ pub const Conn = struct {
     }
 
     fn flush(self: *Conn) !void {
-        try self.sock.write_all(self.io, self.w.bytes());
+        if (self.secure) |t| {
+            try t.writer().write(self.w.bytes());
+        } else {
+            try self.sock.write_all(self.io, self.w.bytes());
+        }
         self.w.clear();
     }
 
@@ -118,7 +141,7 @@ pub const Conn = struct {
                 return p;
             }
             var tmp: [8192]u8 = undefined;
-            const n = try self.sock.read(self.io, &tmp);
+            const n = if (self.secure) |t| try t.reader().read(&tmp) else try self.sock.read(self.io, &tmp);
             if (n == 0) return error.connection_closed;
             self.rbuf.append_slice(tmp[0..n]);
         }
@@ -141,8 +164,24 @@ pub const Conn = struct {
         const h = try parse_handshake(first.body);
         var caps: u32 = client_long_password | client_protocol_41 | client_transactions | client_secure_connection | client_multi_results | client_plugin_auth | client_plugin_auth_lenenc_client_data;
         if (opts.database.len != 0) caps |= client_connect_with_db;
+        if (opts.tls != null) caps |= client_ssl;
         caps &= h.capabilities | client_connect_with_db;
         self.caps = caps;
+        var seq = first.seq +% 1;
+        if (opts.tls) |t| {
+            // SSLRequest（HandshakeResponse 的前 32 字节：能力、最大包、字符集、23 个 0，序号 1），然后在套接字外面握手，真正的响应序号 2
+            if (caps & client_ssl == 0) return error.tls_unsupported;
+            self.w.clear();
+            const req = self.w.begin(seq);
+            self.w.int4(caps);
+            self.w.int4(0x0100_0000);
+            self.w.int1(45);
+            self.w.zeros(23);
+            self.w.end(req);
+            try self.flush();
+            try self.upgrade_tls(t);
+            seq +%= 1;
+        }
         const plugin: []const u8 = if (h.auth_plugin.len != 0) h.auth_plugin else "mysql_native_password";
         var nonce = h.nonce;
         var tok20: [20]u8 = undefined;
@@ -150,7 +189,7 @@ pub const Conn = struct {
         const token = self.token_for(plugin, opts.password, &nonce, &tok20, &tok32) ?? return error.unsupported_auth;
         // HandshakeResponse41（序号 1）
         self.w.clear();
-        const at = self.w.begin(first.seq +% 1);
+        const at = self.w.begin(seq);
         self.w.int4(caps);
         self.w.int4(0x0100_0000); // max packet：16M
         self.w.int1(45); // utf8mb4_general_ci
@@ -163,6 +202,27 @@ pub const Conn = struct {
         self.w.end(at);
         try self.flush();
         try self.finish_auth(opts, &nonce, plugin);
+    }
+
+    fn upgrade_tls(self: *Conn, t: TlsOptions) !void {
+        const net = mem.create(self.a, io.Stream(io.TcpStream));
+        net.* = io.stream(self.sock, self.io);
+        self.net = net;
+        // 系统的根证书只在握手时要：握完就放
+        var store = tls.RootStore.init(self.a);
+        defer store.deinit();
+        var sys_roots: tls.x509.Roots = undefined;
+        if (t.roots == null) {
+            store = try tls.RootStore.system(self.a);
+            sys_roots = store.roots();
+        }
+        const roots = t.roots ?? &sys_roots;
+        const secure = mem.create(self.a, tls.Conn);
+        secure.* = tls.Conn.connect(self.a, net.reader(), net.writer(), .{ .host = t.host, .roots }) catch |e| {
+            mem.destroy(self.a, secure);
+            return e;
+        };
+        self.secure = secure;
     }
 
     fn token_for(self: *Conn, plugin: []const u8, password: []const u8, nonce: []const u8, t20: *[20]u8, t32: *[32]u8) ?[]const u8 {
@@ -202,7 +262,13 @@ pub const Conn = struct {
                 try self.flush();
             } else if (h == 0x01) { // AuthMoreData：0x03 快速认证成功（后面还有一个 OK），0x04 要完整认证
                 if (p.body.len >= 2 and p.body[1] == 0x03) continue;
-                return error.full_auth_needed;
+                // 要完整认证：加密的连接上直接发明文密码（\0 结尾）；没有 TLS 要 RSA 加密，没做
+                if (self.secure == null) return error.full_auth_needed;
+                self.w.clear();
+                const pw = self.w.begin(p.seq +% 1);
+                self.w.cstr(opts.password);
+                self.w.end(pw);
+                try self.flush();
             } else {
                 return error.bad_packet;
             }
