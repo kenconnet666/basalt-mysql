@@ -64,6 +64,12 @@ pub const Result = struct {
         const ref = RowRef{ .res = self, .row = row };
         return db.decode(Row, &ref);
     }
+
+    /// 同 decode，再把紧接着的一列读成 Key（嵌套投影：主查询多选的父键、子查询多选的外键）
+    pub fn decode_keyed(self: *const Result, Row: type, Key: type, row: usize) !db.Keyed(Row, Key) {
+        const ref = RowRef{ .res = self, .row = row };
+        return db.decode_keyed(Row, Key, &ref);
+    }
 };
 
 const RowRef = struct {
