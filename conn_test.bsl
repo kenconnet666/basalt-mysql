@@ -1,0 +1,51 @@
+// 连真的 MySQL（WSL 里的容器 mysql:lts，127.0.0.1:53306，用户 / 密码 / 库都是 basalt；没有就跳过）。
+// caching_sha2_password 要先在服务器缓存里：用 mysql 客户端以这个用户登录一次。
+import std.core.testing;
+import std.io;
+
+fn open() ?Conn {
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
+}
+
+test "简单查询" {
+    var c = open() ?? {
+        io.println("skip: no MySQL on 127.0.0.1:53306");
+        return;
+    };
+    defer c.close();
+    var r = try c.query("select 1 as one, 'x' as s, null as n");
+    defer r.deinit();
+    try #expect(r.ncols == 3 and r.rows() == 1);
+    try #expect(r.get(0, 0).! == "1");
+    try #expect(r.get(0, 1).! == "x");
+    try #expect(r.get(0, 2) == null);
+    try #expect(r.names.items[1] == "s");
+}
+
+test "DDL 和多行" {
+    var c = open() ?? return;
+    defer c.close();
+    var d = try c.query("drop table if exists t_basalt");
+    d.deinit();
+    var e = try c.query("create table t_basalt(id int primary key auto_increment, name varchar(20))");
+    e.deinit();
+    var i = try c.query("insert into t_basalt(name) values ('ada'), (null)");
+    defer i.deinit();
+    try #expect(i.affected_rows == 2);
+    var q = try c.query("select id, name from t_basalt order by id");
+    defer q.deinit();
+    try #expect(q.rows() == 2);
+    try #expect(q.get(0, 1).! == "ada" and q.get(1, 1) == null);
+}
+
+test "服务器的错误" {
+    var c = open() ?? return;
+    defer c.close();
+    var bad = c.query("select * from no_such_table") catch |e| {
+        try #expect(e == error.server_error);
+        try #expect(c.last_code == 1146);
+        return;
+    };
+    bad.deinit();
+    try #expect(false);
+}
