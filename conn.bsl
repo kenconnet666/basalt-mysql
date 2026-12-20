@@ -13,6 +13,7 @@ import std.core.collections.{List};
 import std.core.mem;
 import std.io;
 import std.db;
+import std.core.fmt;
 import .protocol.{Writer, Reader, Packet, frame, parse_handshake, parse_ok, parse_err, native_password, caching_sha2_password};
 import .protocol.{client_long_password, client_protocol_41, client_transactions, client_secure_connection, client_multi_results, client_plugin_auth, client_connect_with_db, client_deprecate_eof};
 
@@ -257,6 +258,226 @@ pub const Conn = struct {
                 _ = i;
                 if (try rr.lenenc_str()) |v| res.cells.push(mem.dupe(self.a, u8, v)) else res.cells.push(null);
             }
+        }
+    }
+
+    /// 带参数的查询：COM_STMT_PREPARE / EXECUTE / CLOSE（二进制协议）；参数按文本送（类型 var_string，服务器转），null 是 NULL；
+    /// 结果的二进制值转成文本放进 Result（整数、浮点、日期时间、字符串……），所以和 query 一样用 get / decode 读
+    pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
+        self.w.clear();
+        self.w.com_stmt_prepare(sql);
+        try self.flush();
+        const pp = try self.read_packet();
+        if (pp.body.len == 0) return error.bad_packet;
+        if (pp.body[0] == 0xff) {
+            self.remember_error(pp.body);
+            return error.server_error;
+        }
+        var pr = Reader{ .b = pp.body };
+        _ = try pr.int1();
+        const stmt_id = try pr.int4();
+        const ncols = try pr.int2();
+        const nparams = try pr.int2();
+        if (nparams as usize != params.len) {
+            try self.close_stmt(stmt_id);
+            return error.param_count_mismatch;
+        }
+        // 参数定义、列定义各一串包（后面各跟一个 EOF）；这里只读掉
+        if (nparams != 0) {
+            var k: u16 = 0;
+            while (k < nparams) : (k += 1) { _ = try self.read_packet(); }
+            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+        }
+        if (ncols != 0) {
+            var k: u16 = 0;
+            while (k < ncols) : (k += 1) { _ = try self.read_packet(); }
+            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+        }
+        // COM_STMT_EXECUTE
+        self.w.clear();
+        const at = self.w.begin(0);
+        self.w.int1(0x17);
+        self.w.int4(stmt_id);
+        self.w.int1(0); // 不用游标
+        self.w.int4(1); // 迭代次数
+        if (nparams != 0) {
+            var bitmap = List(u8).init(self.a);
+            defer bitmap.deinit();
+            var k: usize = 0;
+            while (k < (params.len + 7) / 8) : (k += 1) { bitmap.push(0); }
+            for p, i in params, [0..) {
+                if (p == null) bitmap.items[i / 8] |= (1 << (i % 8)) as u8;
+            }
+            self.w.raw(bitmap.items);
+            self.w.int1(1); // 新的参数类型跟在后面
+            for p in params { _ = p; self.w.int2(0x00fd); } // var_string，有符号
+            for p in params {
+                if (p) |v| {
+                    self.w.lenenc(v.len as u64);
+                    self.w.raw(v);
+                }
+            }
+        }
+        self.w.end(at);
+        try self.flush();
+        var res = try self.read_binary_result();
+        errdefer res.deinit();
+        try self.close_stmt(stmt_id);
+        return res;
+    }
+
+    /// query_params 的方便写法：args 是元组，每个值按类型转成文本
+    pub fn query_args(self: *Conn, sql: []const u8, args: $A) !Result {
+        var texts = List(?[]const u8).init(self.a);
+        defer {
+            for t in texts.items { if (t) |v| mem.free(self.a, v); }
+            texts.deinit();
+        }
+        for f in #fields(A) {
+            texts.push(self.param_text(#field(args, f.name)));
+        }
+        return self.query_params(sql, texts.items);
+    }
+
+    fn param_text(self: *Conn, v: $T) ?[]const u8 {
+        if (#type_kind(T) == .optional) {
+            if (v) |x| return self.param_text(x);
+            return null;
+        } else if (#type_kind(T) == .bool) {
+            return mem.dupe(self.a, u8, if (v) "1" else "0");
+        } else if (#type_kind(T) == .int or #type_kind(T) == .float) {
+            return fmt.alloc_print(self.a, $"{v}");
+        } else {
+            return mem.dupe(self.a, u8, v);
+        }
+    }
+
+    fn show(self: *Conn, v: $T) []const u8 {
+        return fmt.alloc_print(self.a, $"{v}");
+    }
+
+    fn close_stmt(self: *Conn, id: u32) !void {
+        self.w.clear();
+        self.w.com_stmt_close(id); // 服务器不回包
+        try self.flush();
+    }
+
+    // COM_STMT_EXECUTE 的回复：OK、ERR 或者 列数 + 列定义 + 二进制行
+    fn read_binary_result(self: *Conn) !Result {
+        var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
+        errdefer res.deinit();
+        const first = try self.read_packet();
+        if (first.body.len == 0) return error.bad_packet;
+        if (first.body[0] == 0xff) {
+            self.remember_error(first.body);
+            return error.server_error;
+        }
+        if (first.body[0] == 0x00) {
+            const ok = try parse_ok(first.body);
+            res.affected_rows = ok.affected_rows;
+            res.last_insert_id = ok.last_insert_id;
+            return res;
+        }
+        var r = Reader{ .b = first.body };
+        const ncols = ((try r.lenenc()) ?? return error.bad_packet) as usize;
+        res.ncols = ncols;
+        var types = List(u8).init(self.a);
+        defer types.deinit();
+        var unsigned = List(bool).init(self.a);
+        defer unsigned.deinit();
+        for i in [0..ncols) {
+            _ = i;
+            const cp = try self.read_packet();
+            var cr = Reader{ .b = cp.body };
+            _ = try cr.lenenc_str();
+            _ = try cr.lenenc_str();
+            _ = try cr.lenenc_str();
+            _ = try cr.lenenc_str();
+            const name = (try cr.lenenc_str()) ?? "";
+            _ = try cr.lenenc_str(); // org_name
+            _ = try cr.lenenc(); // 固定部分的长度（0x0c）
+            _ = try cr.int2(); // 字符集
+            _ = try cr.int4(); // 列长
+            types.push(try cr.int1());
+            const flags = try cr.int2();
+            unsigned.push((flags & 0x20) != 0);
+            res.names.push(mem.dupe(self.a, u8, name));
+        }
+        if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+        while (true) {
+            const rp = try self.read_packet();
+            if (rp.body.len == 0) return error.bad_packet;
+            if (rp.body[0] == 0xff) {
+                self.remember_error(rp.body);
+                return error.server_error;
+            }
+            if (rp.body[0] == 0xfe and rp.body.len < 0xffffff) return res;
+            // 二进制行：0x00、NULL 位图（(列数 + 7 + 2) / 8 个字节，从第 2 位起）、非 NULL 的值
+            var rr = Reader{ .b = rp.body };
+            _ = try rr.int1();
+            const bm = try rr.take((ncols + 9) / 8);
+            for i in [0..ncols) {
+                const bit = i + 2;
+                if ((bm[bit / 8] & ((1 << (bit % 8)) as u8)) != 0) {
+                    res.cells.push(null);
+                } else {
+                    res.cells.push(try self.binary_value_text(&rr, types.items[i], unsigned.items[i]));
+                }
+            }
+        }
+    }
+
+    // 一个二进制值转成文本（拷一份）
+    fn binary_value_text(self: *Conn, r: *Reader, ty: u8, uns: bool) !?[]const u8 {
+        if (ty == 1) { // tiny
+            const v = try r.int1();
+            return if (uns) self.show(v) else self.show(v as i8);
+        } else if (ty == 2 or ty == 13) { // short、year
+            const v = try r.int2();
+            return if (uns) self.show(v) else self.show(v as i16);
+        } else if (ty == 3 or ty == 9) { // long、int24
+            const v = try r.int4();
+            return if (uns) self.show(v) else self.show(v as i32);
+        } else if (ty == 8) { // longlong
+            const v = try r.int8();
+            return if (uns) self.show(v) else self.show(v as i64);
+        } else if (ty == 4) { // float
+            const bits = try r.int4();
+            const f: f32 = #bit_cast(f32, bits);
+            return fmt.alloc_print(self.a, $"{f}");
+        } else if (ty == 5) { // double
+            const bits = try r.int8();
+            const f: f64 = #bit_cast(f64, bits);
+            return fmt.alloc_print(self.a, $"{f}");
+        } else if (ty == 10 or ty == 12 or ty == 7) { // date、datetime、timestamp：长度字节 + (年 月 日 [时 分 秒 [微秒]])
+            const n = try r.int1();
+            if (n == 0) return mem.dupe(self.a, u8, if (ty == 10) "0000-00-00" else "0000-00-00 00:00:00");
+            const y = try r.int2();
+            const mo = try r.int1();
+            const d = try r.int1();
+            if (ty == 10 or n == 4) return fmt.alloc_print(self.a, $"{y:04}-{mo:02}-{d:02}");
+            const h = try r.int1();
+            const mi = try r.int1();
+            const se = try r.int1();
+            if (n == 7) return fmt.alloc_print(self.a, $"{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}");
+            const us = try r.int4();
+            return fmt.alloc_print(self.a, $"{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}.{us:06}");
+        } else if (ty == 11) { // time：长度字节 + (符号 天 时 分 秒 [微秒])
+            const n = try r.int1();
+            if (n == 0) return mem.dupe(self.a, u8, "00:00:00");
+            const neg = try r.int1();
+            const days = try r.int4();
+            const h = try r.int1();
+            const mi = try r.int1();
+            const se = try r.int1();
+            const hours = days * 24 + (h as u32);
+            const sign: []const u8 = if (neg != 0) "-" else "";
+            if (n == 8) return fmt.alloc_print(self.a, $"{sign}{hours:02}:{mi:02}:{se:02}");
+            const us = try r.int4();
+            return fmt.alloc_print(self.a, $"{sign}{hours:02}:{mi:02}:{se:02}.{us:06}");
+        } else { // 别的（字符串、blob、decimal、json、enum、set、bit、geometry）都是 lenenc 字节串
+            const v = (try r.lenenc_str()) ?? return null;
+            return mem.dupe(self.a, u8, v);
         }
     }
 

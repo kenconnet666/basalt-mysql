@@ -59,3 +59,32 @@ test "解码成结构体" {
     const row = try r.decode(Row, 0);
     try #expect(row.name == "ada" and row.age == 36 and row.score == null and row.ok);
 }
+
+test "带参数的查询（二进制协议）" {
+    var c = open() ?? return;
+    defer c.close();
+    const none: ?i32 = null;
+    var r = try c.query_args("select cast(? as signed) + cast(? as signed) as sum, cast(? as char) as s, ? as n, cast(? as signed) as b, 1.5e0 as f, date('2026-12-20') as d", .{ 40 as i64, 2 as i64, "it's", none, true });
+    defer r.deinit();
+    const Row = struct { sum: i64, s: []const u8, n: ?i32, b: bool, f: f64, d: []const u8 };
+    const row = try r.decode(Row, 0);
+    try #expect(row.sum == 42 and row.s == "it's" and row.n == null and row.b and row.f == 1.5 and row.d == "2026-12-20");
+}
+
+test "二进制的写入和读出" {
+    var c = open() ?? return;
+    defer c.close();
+    var d = try c.query("drop table if exists t_bin");
+    d.deinit();
+    var e = try c.query("create table t_bin(id bigint unsigned primary key, name varchar(20), at datetime(3), score double)");
+    e.deinit();
+    var i = try c.query_args("insert into t_bin values (?, ?, ?, ?)", .{ 18446744073709551615 as u64, "ada", "2026-12-20 07:30:01.250", 2.5 as f64 });
+    defer i.deinit();
+    try #expect(i.affected_rows == 1);
+    var q = try c.query_args("select id, name, at, score from t_bin where id = ?", .{ 18446744073709551615 as u64 });
+    defer q.deinit();
+    try #expect(q.get(0, 0).! == "18446744073709551615");
+    try #expect(q.get(0, 1).! == "ada");
+    try #expect(q.get(0, 2).! == "2026-12-20 07:30:01.250000");
+    try #expect(q.get(0, 3).! == "2.5");
+}
