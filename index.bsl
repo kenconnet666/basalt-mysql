@@ -1,5 +1,11 @@
 //*
-basalt-mysql：纯 basalt 实现协议，不用 libmysqlclient：握手 v10、认证插件（`caching_sha2_password`、`mysql_native_password`）、握手里 TLS 升级；`COM_QUERY`（文本）和 `COM_STMT_PREPARE / EXECUTE`（二进制，参数带类型和 NULL 位图）；`IN (…)` 按 1、2、4、8… 分档生成语句变体、参数补齐（没有数组参数）；连接池。
+basalt-mysql：纯 basalt 实现的 MySQL 协议，不用 libmysqlclient。
+已做：握手 v10、认证插件（caching_sha2_password 的快速认证、mysql_native_password）、文本查询、带参数的二进制预编译语句、结果按位置解码成结构体（std.db.decode）。
+还没做：caching_sha2 的完整认证（要 TLS 或 RSA）、握手里 TLS 升级、预编译语句缓存、连接池、COM_STMT_SEND_LONG_DATA。
 
-骨架：接口和实现按 docs/plan.md 的顺序做。
+    var conn = try mysql.Conn.connect(a, io.blocking(), io.Address.localhost(3306), .{ .user = "u", .password = "p", .database = "d" });
+    var r = try conn.query_args("select name from users where id = ?", .{id});
+    const row = try r.decode(Row, 0);
 *//
+
+pub import .conn.{Conn, Options, Result};
