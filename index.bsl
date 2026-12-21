@@ -11,3 +11,5 @@ TLS：`Options.tls = .{ .host = …, .roots = … }`（握手里先发 SSLReques
 *//
 
 pub import .conn.{Conn, Options, TlsOptions, Result};
+pub import .tx.{Tx, Isolation};
+pub import .tx.begin;
