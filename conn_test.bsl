@@ -3,6 +3,7 @@
 import std.core.testing;
 import std.io;
 import std.tls;
+import std.db;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -148,4 +149,47 @@ test "没有 TLS 的完整认证：向服务器要 RSA 公钥、OAEP 加密密�
     var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "rsa_user", .password = "wrong", .database = "basalt" }) catch return;
     bad.close();
     try #expect(false);
+}
+
+fn open_with(opts_cache: u32) ?Conn {
+    return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(53306), .{ .user = "basalt", .password = "basalt", .database = "basalt", .statement_cache = opts_cache }) catch null;
+}
+
+fn fails(c: *Conn, sql: []const u8, n: i64) bool {
+    var r = c.query_args(sql, .{n}) catch return true;
+    r.deinit();
+    return false;
+}
+
+fn one(c: *Conn, sql: []const u8, n: i64) !i64 {
+    var r = try c.query_args(sql, .{n});
+    defer r.deinit();
+    return db.parse_text(i64, r.get(0, 0));
+}
+
+test "语句缓存：同样的 SQL 只缓存一条、参数不串；满了淘汰、出错的语句被忘掉后还能用" {
+    var c = open_with(2) ?? return;
+    defer c.close();
+    for k in [0..5) {
+        const i = k as i64;
+        try #expect((try one(&c, "select ? + 1", i)) == i + 1);
+    }
+    try #expect(c.cache.items.len == 1);
+    try #expect((try one(&c, "select ? * 2", 5)) == 10);
+    try #expect((try one(&c, "select ? * 3", 5)) == 15);
+    try #expect(c.cache.items.len == 2); // 容量 2：第三条把最久没用的（+ 1）淘汰了
+    try #expect((try one(&c, "select ? + 1", 41)) == 42); // 被淘汰过的再来：重新 PREPARE
+    try #expect(fails(&c, "select * from no_such_table_xyz where id = ?", 1)); // PREPARE 就失败：不进缓存
+    try #expect(c.cache.items.len == 2);
+    try #expect((try one(&c, "select ? * 3", 6)) == 18);
+}
+
+test "语句缓存：statement_cache = 0 不缓存" {
+    var c = open_with(0) ?? return;
+    defer c.close();
+    for k in [0..3) {
+        const i = k as i64;
+        try #expect((try one(&c, "select ? + 1", i)) == i + 1);
+    }
+    try #expect(c.cache.items.len == 0);
 }

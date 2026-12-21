@@ -33,7 +33,11 @@ pub const Options = struct {
     password: []const u8 = "",
     database: []const u8 = "",
     tls: ?TlsOptions = null,
+    statement_cache: u32 = 64, // 带参数的查询缓存多少条预备语句（同样的 SQL 文本只 PREPARE 一次）；0 是不缓存（每次 PREPARE、用完 CLOSE）
 };
+
+// 缓存里的一条预备语句：SQL 文本是键，id 是服务器给的语句号
+const Cached = struct { sql: []u8, id: u32, nparams: u16, used: u64 };
 
 /// 文本结果：cells[行 * ncols + 列]，NULL 是 null
 pub const Result = struct {
@@ -97,16 +101,21 @@ pub const Conn = struct {
     last_code: u16 = 0,
     last_state: [5]u8 = undefined,
     last_message: List(u8),
+    cache: List(Cached),
+    cache_max: usize = 0,
+    cache_clock: u64 = 0,
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a) };
+        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         try c.handshake(opts);
         return c;
     }
 
     pub fn close(self: *Conn) void {
+        for e in self.cache.items { mem.free(self.a, e.sql); }
+        self.cache.deinit(); // 服务器随连接关闭放掉这些语句，不用逐个 CLOSE
         self.w.clear();
         self.w.com_quit();
         self.flush() catch {};
@@ -367,34 +376,37 @@ pub const Conn = struct {
     /// 带参数的查询：COM_STMT_PREPARE / EXECUTE / CLOSE（二进制协议）；参数按文本送（类型 var_string，服务器转），null 是 NULL；
     /// 结果的二进制值转成文本放进 Result（整数、浮点、日期时间、字符串……），所以和 query 一样用 get / decode 读
     pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
-        self.w.clear();
-        self.w.com_stmt_prepare(sql);
-        try self.flush();
-        const pp = try self.read_packet();
-        if (pp.body.len == 0) return error.bad_packet;
-        if (pp.body[0] == 0xff) {
-            self.remember_error(pp.body);
-            return error.server_error;
+        // 语句缓存：命中直接 EXECUTE；没命中 PREPARE 一次、把语句号记下（缓存关着就用完 CLOSE）
+        var hit: ?usize = null;
+        if (self.cache_max > 0) {
+            self.cache_clock += 1;
+            for e, i in self.cache.items, [0..) {
+                if (e.sql == sql) {
+                    hit = i;
+                    break;
+                }
+            }
         }
-        var pr = Reader{ .b = pp.body };
-        _ = try pr.int1();
-        const stmt_id = try pr.int4();
-        const ncols = try pr.int2();
-        const nparams = try pr.int2();
-        if (nparams as usize != params.len) {
-            try self.close_stmt(stmt_id);
-            return error.param_count_mismatch;
-        }
-        // 参数定义、列定义各一串包（后面各跟一个 EOF）；这里只读掉
-        if (nparams != 0) {
-            var k: u16 = 0;
-            while (k < nparams) : (k += 1) { _ = try self.read_packet(); }
-            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
-        }
-        if (ncols != 0) {
-            var k: u16 = 0;
-            while (k < ncols) : (k += 1) { _ = try self.read_packet(); }
-            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+        var stmt_id: u32 = 0;
+        var nparams: u16 = 0;
+        if (hit) |i| {
+            self.cache.items[i].used = self.cache_clock;
+            stmt_id = self.cache.items[i].id;
+            nparams = self.cache.items[i].nparams;
+            if (nparams as usize != params.len) return error.param_count_mismatch;
+        } else {
+            const pr = try self.prepare(sql);
+            stmt_id = pr.id;
+            nparams = pr.nparams;
+            if (nparams as usize != params.len) {
+                try self.close_stmt(stmt_id);
+                return error.param_count_mismatch;
+            }
+            if (self.cache_max > 0) {
+                if (self.cache.items.len >= self.cache_max) try self.evict();
+                self.cache.push(.{ .sql = mem.dupe(self.a, u8, sql), .id = stmt_id, .nparams = nparams, .used = self.cache_clock });
+                hit = self.cache.items.len - 1;
+            }
         }
         // COM_STMT_EXECUTE
         self.w.clear();
@@ -423,10 +435,64 @@ pub const Conn = struct {
         }
         self.w.end(at);
         try self.flush();
-        var res = try self.read_binary_result();
+        var res = self.read_binary_result() catch |e| {
+            if (hit) |i| self.forget(i) else self.close_stmt(stmt_id) catch {}; // 出错的语句不再信：下次重新 PREPARE
+            return e;
+        };
         errdefer res.deinit();
-        try self.close_stmt(stmt_id);
+        if (hit == null) try self.close_stmt(stmt_id); // 没进缓存的用完就关
         return res;
+    }
+
+    const Prepared = struct { id: u32, nparams: u16 };
+
+    // COM_STMT_PREPARE：读回语句号和参数个数（参数、列的定义包读掉）
+    fn prepare(self: *Conn, sql: []const u8) !Prepared {
+        self.w.clear();
+        self.w.com_stmt_prepare(sql);
+        try self.flush();
+        const pp = try self.read_packet();
+        if (pp.body.len == 0) return error.bad_packet;
+        if (pp.body[0] == 0xff) {
+            self.remember_error(pp.body);
+            return error.server_error;
+        }
+        var pr = Reader{ .b = pp.body };
+        _ = try pr.int1();
+        const id = try pr.int4();
+        const ncols = try pr.int2();
+        const nparams = try pr.int2();
+        // 参数定义、列定义各一串包（后面各跟一个 EOF）；这里只读掉
+        if (nparams != 0) {
+            var k: u16 = 0;
+            while (k < nparams) : (k += 1) { _ = try self.read_packet(); }
+            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+        }
+        if (ncols != 0) {
+            var k: u16 = 0;
+            while (k < ncols) : (k += 1) { _ = try self.read_packet(); }
+            if ((self.caps & client_deprecate_eof) == 0) _ = try self.read_packet();
+        }
+        return .{ .id = id, .nparams = nparams };
+    }
+
+    // 淘汰最久没用的一条（COM_STMT_CLOSE）
+    fn evict(self: *Conn) !void {
+        var oldest: usize = 0;
+        for e, i in self.cache.items, [0..) {
+            if (e.used < self.cache.items[oldest].used) oldest = i;
+        }
+        const id = self.cache.items[oldest].id;
+        const e = self.cache.swap_remove(oldest);
+        mem.free(self.a, e.sql);
+        try self.close_stmt(id);
+    }
+
+    fn forget(self: *Conn, i: usize) void {
+        const id = self.cache.items[i].id;
+        const e = self.cache.swap_remove(i);
+        mem.free(self.a, e.sql);
+        self.close_stmt(id) catch {};
     }
 
     /// query_params 的方便写法：args 是元组，每个值按类型转成文本
