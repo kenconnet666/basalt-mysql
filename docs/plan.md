@@ -9,5 +9,5 @@
 | 4 | 事务（`tx.bsl`：`begin(conn, opts)`、隔离级别 / 只读、`savepoint`、`commit` / `rollback`，`defer` 自动回滚） | ✅ |
 | 5 | 连接串（`url.bsl`：`mysql://`、%XX、`ssl-mode`、`statement_cache`，不认识的参数报错；`connect_url` 查主机、逐个地址试连） | ✅（2026-12-21） |
 | 6 | 真数据库的测试（basalt-query 的 CI 三个容器并行）、和内存查询的差分测试（basalt-query/mysql/diff_test.bsl） | ✅ |
-| 7 | 读超时和取消（KILL QUERY）、连接是否还活着（COM_PING）、驱动自带的池（现在用 basalt-query 的通用 Pool） | ⬜ |
+| 7 | 读超时和取消（KILL QUERY）（ping 做了：Conn.ping）、驱动自带的池（现在用 basalt-query 的通用 Pool） | ⬜ |
 | 8 | 流式读行（不先收齐整个结果）、多结果集 | ⬜ |

@@ -321,6 +321,20 @@ pub const Conn = struct {
         }
     }
 
+    /// 连接还活着没有（COM_PING，服务器回 OK）：池在借出前、空闲久了以后用它查；断了的是读写的错误（error.connection_reset 这类）
+    pub fn ping(self: *Conn) !void {
+        self.w.clear();
+        self.w.com_ping();
+        try self.flush();
+        const p = try self.read_packet();
+        if (p.body.len == 0) return error.bad_packet;
+        if (p.body[0] == 0xff) {
+            self.remember_error(p.body);
+            return error.server_error;
+        }
+        if (p.body[0] != 0x00) return error.bad_packet;
+    }
+
     /// 文本查询（COM_QUERY）
     pub fn query(self: *Conn, sql: []const u8) !Result {
         self.w.clear();

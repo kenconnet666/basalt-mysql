@@ -24,6 +24,23 @@ test "简单查询" {
     try #expect(r.names.items[1] == "s");
 }
 
+test "ping 和连接串：COM_PING 回 OK，connect_url 查 localhost 连上" {
+    var c = open() ?? return;
+    defer c.close();
+    try c.ping();
+    try c.ping(); // 连着发两次：OK 包读干净了，序号从 0 重来
+    var u = mysql_url("mysql://basalt:basalt@localhost:53306/basalt?statement_cache=4") ?? return;
+    defer u.close();
+    try u.ping();
+    var r = try u.query("select database()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "basalt");
+}
+
+fn mysql_url(text: []const u8) ?Conn {
+    return connect_url(testing.allocator(), io.blocking(), text) catch null;
+}
+
 test "DDL 和多行" {
     var c = open() ?? return;
     defer c.close();
@@ -83,7 +100,7 @@ test "二进制的写入和读出" {
     var i = try c.query_args("insert into t_bin values (?, ?, ?, ?)", .{ 18446744073709551615 as u64, "ada", "2026-12-20 07:30:01.250", 2.5 as f64 });
     defer i.deinit();
     try #expect(i.affected_rows == 1);
-    var q = try c.query_args("select id, name, at, score from t_bin where id = ?", .{ 18446744073709551615 as u64 });
+    var q = try c.query_args("select id, name, at, score from t_bin where id = ?", .{18446744073709551615 as u64});
     defer q.deinit();
     try #expect(q.get(0, 0).! == "18446744073709551615");
     try #expect(q.get(0, 1).! == "ada");
